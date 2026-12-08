@@ -1,9 +1,11 @@
 import json
+import pandas as pd
 import hashlib
 import urllib.request
 import urllib.error
 from urllib.parse import quote
 from fastapi import HTTPException, UploadFile, File, Form
+from fastapi.responses import FileResponse
 from pathlib import Path
 from io import BytesIO
 from pypdf import PdfReader
@@ -79,6 +81,28 @@ JUDGE_FEATURES_PATH = os.path.join(
 )
 
 
+# NEW STRUCTURED PRIORITY MODEL
+NEW_PRIORITY_PREPROCESSOR_PATH = os.path.join(
+    MODELS_DIR,
+    "court_priority_preprocessor.pkl"
+)
+
+NEW_PRIORITY_XGBOOST_PATH = os.path.join(
+    MODELS_DIR,
+    "court_priority_xgboost.json"
+)
+
+NEW_PRIORITY_FEATURES_PATH = os.path.join(
+    MODELS_DIR,
+    "court_priority_features.json"
+)
+
+NEW_PRIORITY_ENCODER_PATH = os.path.join(
+    MODELS_DIR,
+    "priority_label_encoder.pkl"
+)
+
+
 # ============================================================
 # LOAD AI MODELS
 # ============================================================
@@ -101,6 +125,65 @@ try:
 except Exception as e:
     priority_model = None
     print("ERROR loading priority model:")
+    print(e)
+
+
+# ------------------------------------------------------------
+# 1B. New structured priority model
+# ------------------------------------------------------------
+
+try:
+    structured_preprocessor = joblib.load(
+        NEW_PRIORITY_PREPROCESSOR_PATH
+    )
+
+    structured_priority_model = xgb.XGBClassifier()
+    structured_priority_model.load_model(
+        NEW_PRIORITY_XGBOOST_PATH
+    )
+
+    with open(
+        NEW_PRIORITY_FEATURES_PATH,
+        "r",
+        encoding="utf-8"
+    ) as feature_file:
+        structured_priority_features = json.load(feature_file)
+
+    structured_priority_label_encoder = joblib.load(
+        NEW_PRIORITY_ENCODER_PATH
+    )
+
+    if not isinstance(structured_priority_features, list):
+        raise ValueError("Priority feature file must contain a JSON list.")
+
+    expected_features = {
+        "case_type",
+        "case_subtype",
+        "custody_or_detention",
+        "imminent_harm",
+        "vulnerable_person_immediate_risk",
+        "urgent_interim_relief",
+        "deadline_within_7_days",
+        "hearing_within_7_days",
+        "imminent_irreversible_harm",
+        "complexity_score",
+        "estimated_duration_days",
+        "pending_references_at_filing"
+    }
+
+    if set(structured_priority_features) != expected_features:
+        raise ValueError(
+            "The saved priority feature list does not match the API input fields."
+        )
+
+    print("New structured priority model loaded successfully.")
+
+except Exception as e:
+    structured_preprocessor = None
+    structured_priority_model = None
+    structured_priority_features = None
+    structured_priority_label_encoder = None
+    print("ERROR loading new structured priority model:")
     print(e)
 
 
@@ -461,6 +544,117 @@ def predict_priority(data: PriorityRequest):
 
 
 # ============================================================
+# 1B. NEW STRUCTURED PRIORITY PREDICTION
+# ============================================================
+
+class StructuredPriorityRequest(BaseModel):
+    case_type: str
+    case_subtype: str
+
+    custody_or_detention: bool
+    imminent_harm: bool
+    vulnerable_person_immediate_risk: bool
+    urgent_interim_relief: bool
+    deadline_within_7_days: bool
+    hearing_within_7_days: bool
+    imminent_irreversible_harm: bool
+
+    complexity_score: float
+    estimated_duration_days: float
+    pending_references_at_filing: float
+
+
+@app.post("/predict-priority-structured")
+def predict_priority_structured(data: StructuredPriorityRequest):
+    if (
+        structured_preprocessor is None
+        or structured_priority_model is None
+        or structured_priority_features is None
+        or structured_priority_label_encoder is None
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="Structured priority model is not loaded. Check backend startup logs."
+        )
+
+    try:
+        input_row = {
+            "case_type": data.case_type,
+            "case_subtype": data.case_subtype,
+            "custody_or_detention": int(data.custody_or_detention),
+            "imminent_harm": int(data.imminent_harm),
+            "vulnerable_person_immediate_risk": int(
+                data.vulnerable_person_immediate_risk
+            ),
+            "urgent_interim_relief": int(data.urgent_interim_relief),
+            "deadline_within_7_days": int(data.deadline_within_7_days),
+            "hearing_within_7_days": int(data.hearing_within_7_days),
+            "imminent_irreversible_harm": int(
+                data.imminent_irreversible_harm
+            ),
+            "complexity_score": float(data.complexity_score),
+            "estimated_duration_days": float(data.estimated_duration_days),
+            "pending_references_at_filing": float(
+                data.pending_references_at_filing
+            )
+        }
+
+        input_df = pd.DataFrame(
+            [input_row],
+            columns=structured_priority_features
+        )
+
+        transformed = structured_preprocessor.transform(input_df)
+        probabilities = structured_priority_model.predict_proba(transformed)[0]
+        encoded_prediction = int(
+            structured_priority_model.predict(transformed)[0]
+        )
+
+        predicted_label = str(
+            structured_priority_label_encoder.inverse_transform(
+                [encoded_prediction]
+            )[0]
+        )
+
+        encoded_classes = getattr(
+            structured_priority_model,
+            "classes_",
+            list(range(len(probabilities)))
+        )
+
+        probability_result = {}
+        for encoded_class, probability in zip(
+            encoded_classes, probabilities
+        ):
+            label = structured_priority_label_encoder.inverse_transform(
+                [int(encoded_class)]
+            )[0]
+            probability_result[str(label)] = round(
+                float(probability) * 100, 2
+            )
+
+        return {
+            "success": True,
+            "predicted_priority": predicted_label,
+            "probabilities": probability_result,
+            "features_used": input_row,
+            "disclaimer": (
+                "This model was trained on synthetic prototype data. "
+                "Its predictions are for demonstration and require validation "
+                "on properly labelled real court data before operational use."
+            )
+        }
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Structured priority prediction failed: {str(e)}"
+        )
+
+
+# ============================================================
+
+
 # 2. CASE CLASSIFICATION
 # ============================================================
 

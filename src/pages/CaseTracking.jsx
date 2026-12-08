@@ -1,32 +1,73 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Helmet } from 'react-helmet-async';
-import { FaSearch, FaCheckCircle, FaClock, FaUser, FaFileAlt, FaLink } from 'react-icons/fa';
-import { ref, get, query, orderByChild, equalTo, onValue, off } from "firebase/database";
+import { FaSearch, FaCheckCircle, FaClock, FaFileAlt, FaLink } from 'react-icons/fa';
+import { ref, get, onValue, off } from "firebase/database";
 import { db } from "../firebase";
 
 const CaseTracking = () => {
   const [caseId, setCaseId] = useState('');
-  const [cnic, setCnic] = useState('');
   const [caseData, setCaseData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const caseRef = useRef(null);
 
-  const formatCaseData = (data, id) => ({
-    id: id,
-    title: data.title || 'Untitled Case',
-    status: data.status || 'Unknown',
-    statusColor: data.statusColor || '#FF9A56',
-    nextHearing: data.hearingDate || 'Not scheduled',
-    judge: data.judge || 'Not assigned',
-    filedDate: data.filedDate || 'Unknown',
-    court: data.court || 'Not specified',
-    blockchainHash: data.blockchainHash || 'N/A',
-    progress: data.progress || 0,
-    parties: data.parties || [],
-    documents: data.documents || []
-  });
+  const getText = (value, fallback = 'Not available') => {
+    if (value === null || value === undefined || value === '') return fallback;
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return String(value);
+    if (Array.isArray(value)) return value.map((item) => getText(item, '')).filter(Boolean).join(', ') || fallback;
+    if (typeof value === 'object') return value.name || value.fullName || value.fileName || value.title || fallback;
+    return fallback;
+  };
+
+  const formatDate = (value) => {
+    if (!value) return 'Not available';
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? getText(value) : date.toLocaleDateString();
+  };
+
+  const formatCaseData = (data, id) => {
+    const rawDocuments = data.documents || data.uploadedDocuments || data.caseDocuments || [];
+    const documents = Array.isArray(rawDocuments)
+      ? rawDocuments
+      : rawDocuments && typeof rawDocuments === 'object'
+        ? Object.values(rawDocuments)
+        : [];
+
+    const rawParties = data.parties || data.partyDetails || [];
+    const parties = Array.isArray(rawParties)
+      ? rawParties
+      : rawParties && typeof rawParties === 'object'
+        ? Object.values(rawParties)
+        : [];
+
+    return {
+      id,
+      title: getText(data.title || data.caseTitle || data.description || data.caseType, 'Untitled Case'),
+      caseType: getText(data.predictedCaseType || data.caseType || data.type, 'Not available'),
+      status: getText(data.status, 'Unknown'),
+      statusColor: data.statusColor || '#FF9A56',
+      priority: getText(data.priority || data.predictedPriority, 'Not assigned'),
+      nextHearing: formatDate(data.hearingDate || data.nextHearingDate),
+      judge: getText(data.judge || data.assignedJudge || data.judgeName, 'Not assigned'),
+      filedDate: formatDate(data.filedDate || data.createdAt || data.submittedAt),
+      court: getText(data.court || data.courtName, 'Not specified'),
+      blockchainHash: getText(data.blockchainHash || data.documentHash || data.hash, 'Not available'),
+      progress: Math.min(100, Math.max(0, Number(data.progress) || 0)),
+      estimatedDuration: getText(data.predictedDuration || data.predictedDurationDays || data.estimatedDurationDays, 'Not available'),
+      citizenName: getText(data.userDisplayName || data.fullName || data.citizenName || data.applicantName, 'Not available'),
+      lawyerRequestStatus: getText(data.lawyerRequestStatus, 'Not requested'),
+      description: getText(data.description || data.caseDescription, 'No case description provided.'),
+      parties: parties.map((party) => getText(party, '')).filter(Boolean),
+      documents: documents.map((doc) => {
+        if (typeof doc === 'string') return { name: doc, url: '' };
+        return {
+          name: getText(doc?.fileName || doc?.name || doc?.title, 'Document'),
+          url: typeof doc?.url === 'string' ? doc.url : typeof doc?.downloadURL === 'string' ? doc.downloadURL : ''
+        };
+      })
+    };
+  };
 
   const attachListener = (path) => {
     if (caseRef.current) {
@@ -62,57 +103,45 @@ const CaseTracking = () => {
     };
   }, []);
 
+  
   const handleTrack = async (e) => {
     e.preventDefault();
+
     setError('');
     setCaseData(null);
+
     if (caseRef.current) {
       off(caseRef.current);
       caseRef.current = null;
     }
 
-    if (!caseId && !cnic) {
-      setError('Please enter Case ID or CNIC');
+    const cleanCaseId = caseId.trim();
+
+    if (!cleanCaseId) {
+      setError('Please enter your Case ID.');
       return;
     }
 
     setLoading(true);
 
     try {
-      let path = null;
-      if (caseId) {
-        const caseDbRef = ref(db, `cases/${caseId}`);
-        const snapshot = await get(caseDbRef);
-        if (snapshot.exists()) {
-          path = `cases/${caseId}`;
-        } else {
-          setError('No case found with this Case ID.');
-          setLoading(false);
-          return;
-        }
-      } else if (cnic) {
-        const casesRef = ref(db, 'cases');
-        const cnicQuery = query(casesRef, orderByChild('cnic'), equalTo(cnic));
-        const snapshot = await get(cnicQuery);
-        if (snapshot.exists()) {
-          const key = Object.keys(snapshot.val())[0];
-          path = `cases/${key}`;
-        } else {
-          setError('No case found with this CNIC.');
-          setLoading(false);
-          return;
-        }
-      }
+      const caseDbRef = ref(db, `cases/${cleanCaseId}`);
+      const snapshot = await get(caseDbRef);
 
-      if (path) {
-        attachListener(path);
+      if (snapshot.exists()) {
+        attachListener(`cases/${cleanCaseId}`);
+      } else {
+        setError('No case found with this Case ID.');
+        setLoading(false);
       }
     } catch (err) {
-      console.error(err);
+      console.error('Case tracking error:', err);
       setError('Failed to fetch case data. Please try again.');
       setLoading(false);
     }
   };
+
+ 
 
   const getStatusIcon = (status) => {
     if (status === 'In Progress') return <FaClock style={{ color: '#FF9A56' }} />;
@@ -268,7 +297,7 @@ const CaseTracking = () => {
         }
         .tracking-inputs {
           display: grid;
-          grid-template-columns: 1fr auto 1fr;
+          grid-template-columns: 1fr;
           gap: 1.5rem;
           align-items: end;
         }
@@ -547,6 +576,37 @@ const CaseTracking = () => {
           font-weight: 500;
         }
 
+        .details-heading {
+          color: var(--black);
+          font-size: 1.1rem;
+          font-weight: 700;
+          margin: 0 0 1rem;
+        }
+        .case-description {
+          margin: 0 0 1.5rem;
+          padding: 1rem;
+          background: #F8FBFE;
+          border: 1px solid #E1EFF8;
+          border-radius: 10px;
+          color: var(--black);
+          line-height: 1.6;
+          overflow-wrap: anywhere;
+        }
+        .document-empty {
+          color: var(--gray);
+          font-size: 0.9rem;
+          padding: 0.8rem;
+        }
+        .view-link {
+          display: inline-block;
+          text-decoration: none;
+          padding: 0.35rem 1rem;
+          background: rgba(79, 195, 247, 0.15);
+          border-radius: 6px;
+          color: var(--sky-dark);
+          font-size: 0.8rem;
+          font-weight: 600;
+        }
         .party-tag {
           display: inline-block;
           padding: 0.2rem 0.8rem;
@@ -747,7 +807,7 @@ const CaseTracking = () => {
                 Track Your <span className="highlight">Case</span>
               </h1>
               <p className="tracking-subtitle">
-                Enter your Case ID or CNIC to check the current status and progress of your case
+                Enter your Case ID to check the current status and progress of your case
               </p>
             </div>
 
@@ -762,20 +822,7 @@ const CaseTracking = () => {
                         type="text"
                         value={caseId}
                         onChange={(e) => setCaseId(e.target.value)}
-                        placeholder="e.g., 2026-C-001"
-                      />
-                    </div>
-                  </div>
-                  <div className="form-divider">OR</div>
-                  <div className="form-group">
-                    <label>CNIC Number</label>
-                    <div className="input-wrapper">
-                      <FaUser className="input-icon" />
-                      <input
-                        type="text"
-                        value={cnic}
-                        onChange={(e) => setCnic(e.target.value)}
-                        placeholder="XXXXX-XXXXXXX-X"
+                        placeholder="Enter your Case ID"
                       />
                     </div>
                   </div>
@@ -827,13 +874,26 @@ const CaseTracking = () => {
                       </div>
                     </div>
 
+                    <h4 className="details-heading">Case Information</h4>
                     <div className="result-grid">
                       <div className="result-item">
-                        <span className="result-label">Title</span>
+                        <span className="result-label">Case Title</span>
                         <span className="result-value">{caseData.title}</span>
                       </div>
                       <div className="result-item">
-                        <span className="result-label">Judge</span>
+                        <span className="result-label">Case Type</span>
+                        <span className="result-value">{caseData.caseType}</span>
+                      </div>
+                      <div className="result-item">
+                        <span className="result-label">Priority</span>
+                        <span className="result-value">{caseData.priority}</span>
+                      </div>
+                      <div className="result-item">
+                        <span className="result-label">Applicant</span>
+                        <span className="result-value">{caseData.citizenName}</span>
+                      </div>
+                      <div className="result-item">
+                        <span className="result-label">Assigned Judge</span>
                         <span className="result-value">{caseData.judge}</span>
                       </div>
                       <div className="result-item">
@@ -849,14 +909,27 @@ const CaseTracking = () => {
                         <span className="result-value">{caseData.court}</span>
                       </div>
                       <div className="result-item">
+                        <span className="result-label">Estimated Duration (Days)</span>
+                        <span className="result-value">{caseData.estimatedDuration}</span>
+                      </div>
+                      <div className="result-item">
+                        <span className="result-label">Lawyer Request</span>
+                        <span className="result-value">{caseData.lawyerRequestStatus}</span>
+                      </div>
+                      <div className="result-item">
                         <span className="result-label">Parties</span>
                         <span className="result-value">
-                          {caseData.parties.map((party, i) => (
-                            <span key={i} className="party-tag">{party}</span>
-                          ))}
+                          {caseData.parties.length > 0
+                            ? caseData.parties.map((party, i) => (
+                                <span key={i} className="party-tag">{party}</span>
+                              ))
+                            : 'Not available'}
                         </span>
                       </div>
                     </div>
+
+                    <h4 className="details-heading">Case Description</h4>
+                    <p className="case-description">{caseData.description}</p>
 
                     <div className="blockchain-section">
                       <div className="blockchain-header">
@@ -875,13 +948,21 @@ const CaseTracking = () => {
                     <div className="documents-section">
                       <h4>Documents</h4>
                       <div className="documents-list">
-                        {caseData.documents.map((doc, i) => (
-                          <div key={i} className="document-item">
-                            <FaFileAlt />
-                            <span>{doc}</span>
-                            <button className="view-btn">View</button>
-                          </div>
-                        ))}
+                        {caseData.documents.length > 0 ? (
+                          caseData.documents.map((doc, i) => (
+                            <div key={i} className="document-item">
+                              <FaFileAlt />
+                              <span>{doc.name}</span>
+                              {doc.url ? (
+                                <a className="view-link" href={doc.url} target="_blank" rel="noopener noreferrer">View</a>
+                              ) : (
+                                <span className="view-btn">No link</span>
+                              )}
+                            </div>
+                          ))
+                        ) : (
+                          <p className="document-empty">No documents available for this case.</p>
+                        )}
                       </div>
                     </div>
                   </motion.div>

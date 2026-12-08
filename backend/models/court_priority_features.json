@@ -1,0 +1,14 @@
+[
+    "case_type",
+    "case_subtype",
+    "custody_or_detention",
+    "imminent_harm",
+    "vulnerable_person_immediate_risk",
+    "urgent_interim_relief",
+    "deadline_within_7_days",
+    "hearing_within_7_days",
+    "imminent_irreversible_harm",
+    "complexity_score",
+    "estimated_duration_days",
+    "pending_references_at_filing"
+]

@@ -757,8 +757,10 @@ console.log('DISTRICT VALUE:', data?.district, data?.location);
     'Not available';
 
   const priority =
-    caseData.priority ||
-    'Normal';
+  caseData.predictedPriority ||
+  caseData.predicted_priority ||
+  caseData.priority ||
+  'Normal';
 
   const status =
     caseData.status ||

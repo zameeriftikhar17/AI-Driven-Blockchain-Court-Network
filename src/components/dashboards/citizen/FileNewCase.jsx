@@ -62,6 +62,19 @@ const FileNewCase = () => {
   const [predictedCaseType, setPredictedCaseType] = useState('');
   const [predictedPriority, setPredictedPriority] = useState('');
   const [predictedDuration, setPredictedDuration] = useState(null);
+  const [priorityProbabilities, setPriorityProbabilities] = useState(null);
+  const [priorityDisclaimer, setPriorityDisclaimer] = useState('');
+
+  // Urgency answers collected from the citizen for the structured model.
+  const [priorityFactors, setPriorityFactors] = useState({
+    custody_or_detention: false,
+    imminent_harm: false,
+    vulnerable_person_immediate_risk: false,
+    urgent_interim_relief: false,
+    deadline_within_7_days: false,
+    hearing_within_7_days: false,
+    imminent_irreversible_harm: false
+  });
 
   // ============================================================
   // BLOCKCHAIN STATE - NEW
@@ -262,7 +275,7 @@ const uploadDocuments = async (caseId, documents) => {
   });
 
   const response = await fetch(
-    'http://127.0.0.1:8000/upload-case-documents',
+    `${API_BASE_URL}/upload-case-documents`,
     {
       method: 'POST',
       body: uploadData
@@ -281,7 +294,9 @@ const uploadDocuments = async (caseId, documents) => {
 
   return result.documents.map((document) => ({
     ...document,
-    url: `http://127.0.0.1:8000${document.url}`
+    url: document.url?.startsWith('http')
+      ? document.url
+      : `${API_BASE_URL}${document.url || ''}`
   }));
 };
 
@@ -646,216 +661,6 @@ const uploadDocuments = async (caseId, documents) => {
       );
 
       // ========================================================
-      // AI PRIORITY
-      // ========================================================
-
-      const normalizedCaseType =
-        String(aiCaseType)
-          .toLowerCase();
-
-      const priorityPayload = {
-        complexity_score:
-          0.5,
-
-        case_age:
-          0,
-
-        estimated_duration_days:
-          0,
-
-        hearing_count:
-          0,
-
-        adjournment_count:
-          0,
-
-        pending_references:
-          0,
-
-        judgment_complexity:
-          0.5,
-
-        workload_score:
-          0,
-
-        total_citations:
-          0,
-
-        cases_cited_count:
-          0,
-
-        statutes_cited_count:
-          0,
-
-        foreign_citations:
-          0,
-
-        number_of_parties:
-          2,
-
-        page_count:
-          1,
-
-        word_count:
-          words.length,
-
-        sentence_count:
-          sentences.length,
-
-        is_appeal:
-          0,
-
-        case_type_civil:
-          normalizedCaseType.includes(
-            'civil'
-          )
-            ? 1
-            : 0,
-
-        case_type_constitutional:
-          normalizedCaseType.includes(
-            'constitutional'
-          )
-            ? 1
-            : 0,
-
-        case_type_corporate:
-          normalizedCaseType.includes(
-            'corporate'
-          )
-            ? 1
-            : 0,
-
-        case_type_criminal:
-          normalizedCaseType.includes(
-            'criminal'
-          )
-            ? 1
-            : 0,
-
-        case_type_election:
-          normalizedCaseType.includes(
-            'election'
-          )
-            ? 1
-            : 0,
-
-        case_type_family:
-          normalizedCaseType.includes(
-            'family'
-          )
-            ? 1
-            : 0,
-
-        case_type_service:
-          normalizedCaseType.includes(
-            'service'
-          )
-            ? 1
-            : 0,
-
-        case_type_tax:
-          normalizedCaseType.includes(
-            'tax'
-          )
-            ? 1
-            : 0,
-
-        case_type_uncategorized:
-          normalizedCaseType.includes(
-            'unknown'
-          )
-            ? 1
-            : 0
-      };
-
-      console.log(
-        'Sending data to AI priority model...'
-      );
-
-      const priorityResponse =
-        await fetch(
-          `${API_BASE_URL}/predict-priority`,
-          {
-            method: 'POST',
-
-            headers: {
-              'Content-Type':
-                'application/json',
-
-              Accept:
-                'application/json'
-            },
-
-            body:
-              JSON.stringify(
-                priorityPayload
-              )
-          }
-        );
-
-      if (!priorityResponse.ok) {
-        const errorText =
-          await priorityResponse.text();
-
-        throw new Error(
-          `Priority prediction failed: ${errorText}`
-        );
-      }
-
-      const priorityResult =
-        await priorityResponse.json();
-
-      console.log(
-        'AI Priority Result:',
-        priorityResult
-      );
-
-      if (
-        priorityResult?.success === false
-      ) {
-        throw new Error(
-          priorityResult?.error ||
-          'AI priority prediction failed.'
-        );
-      }
-
-      const aiPriority =
-        priorityResult
-          ?.predicted_priority ??
-        null;
-
-      let priorityLabel =
-        'Unknown';
-
-      if (
-        String(aiPriority) === '1'
-      ) {
-        priorityLabel =
-          'High';
-      } else if (
-        String(aiPriority) === '2'
-      ) {
-        priorityLabel =
-          'Medium';
-      } else if (
-        String(aiPriority) === '3'
-      ) {
-        priorityLabel =
-          'Low';
-      } else if (
-        aiPriority !== null &&
-        aiPriority !== undefined
-      ) {
-        priorityLabel =
-          String(aiPriority);
-      }
-
-      setPredictedPriority(
-        priorityLabel
-      );
-
-      // ========================================================
       // AI DURATION
       // ========================================================
 
@@ -1101,6 +906,73 @@ if (formData.documents && formData.documents.length > 0) {
         durationDays
       );
 
+
+      // ========================================================
+      // STRUCTURED AI PRIORITY MODEL (GROUP MEMBER UPDATE)
+      // Run after duration prediction so estimated duration is included.
+      // ========================================================
+
+      const normalizedCaseType = String(aiCaseType)
+        .trim()
+        .toLowerCase()
+        .replace(/[\s-]+/g, '_');
+
+      const priorityPayload = {
+        case_type: normalizedCaseType,
+        // The current form does not ask for a subtype, so keep the
+        // same neutral value used in the group member's implementation.
+        case_subtype: 'unknown',
+        ...priorityFactors,
+        complexity_score: 0.5,
+        estimated_duration_days:
+          durationDays !== null && Number.isFinite(Number(durationDays))
+            ? Number(durationDays)
+            : 180,
+        pending_references_at_filing: 0
+      };
+
+      console.log(
+        'Calling structured AI priority model:',
+        `${API_BASE_URL}/predict-priority-structured`
+      );
+      console.log('Structured Priority Payload:', priorityPayload);
+
+      const priorityResponse = await fetch(
+        `${API_BASE_URL}/predict-priority-structured`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json'
+          },
+          body: JSON.stringify(priorityPayload)
+        }
+      );
+
+      if (!priorityResponse.ok) {
+        const errorText = await priorityResponse.text();
+        throw new Error(`Priority prediction failed: ${errorText}`);
+      }
+
+      const priorityResult = await priorityResponse.json();
+      console.log('Structured AI Priority Result:', priorityResult);
+
+      if (priorityResult?.success === false) {
+        throw new Error(
+          priorityResult?.detail ||
+          priorityResult?.error ||
+          'AI priority prediction failed.'
+        );
+      }
+
+      const priorityLabel = String(
+        priorityResult?.predicted_priority || 'Unknown'
+      ).toUpperCase();
+
+      setPredictedPriority(priorityLabel);
+      setPriorityProbabilities(priorityResult?.probabilities || null);
+      setPriorityDisclaimer(priorityResult?.disclaimer || '');
+
       // ========================================================
       // CREATE CASE ID
       // ========================================================
@@ -1176,6 +1048,17 @@ console.log(
 
         predictedPriority:
           priorityLabel,
+
+        priorityProbabilities:
+          priorityResult?.probabilities || null,
+
+        priorityDisclaimer:
+          priorityResult?.disclaimer || '',
+
+        priorityFeaturesUsed:
+          priorityResult?.features_used || priorityPayload,
+
+        priorityFactors,
 
         predictedDurationDays:
           durationDays !== null
@@ -1270,7 +1153,7 @@ blockchainStatus:
           true,
 
         aiModel:
-          'Case Classification + Priority + Duration Models',
+          'Case Classification + Structured Priority + Duration Models',
 
         aiProcessedAt:
           new Date().toISOString(),
@@ -1607,6 +1490,46 @@ try {
   // UI
   // ============================================================
 
+  // These seven answers map directly to the boolean inputs expected by
+  // /predict-priority-structured. Keep the keys unchanged for the API.
+  const urgencyQuestions = [
+    {
+      key: 'custody_or_detention',
+      question: 'Is anyone involved in this case currently in jail, police custody, or detention?',
+      help: 'Select this only if a person is already being held in custody.'
+    },
+    {
+      key: 'imminent_harm',
+      question: 'Is anyone facing an immediate threat of violence, injury, or other serious harm?',
+      help: 'This means there is a present or near-term danger, not just a general concern.'
+    },
+    {
+      key: 'vulnerable_person_immediate_risk',
+      question: 'Is a child, elderly person, person with a disability, or dependent person at immediate risk?',
+      help: 'Select this when a person who may need extra protection is currently at risk.'
+    },
+    {
+      key: 'urgent_interim_relief',
+      question: 'Do you need an urgent temporary court order before the final decision?',
+      help: 'For example, temporary protection, a stay order, or temporary custody/maintenance.'
+    },
+    {
+      key: 'deadline_within_7_days',
+      question: 'Is there a legal deadline that falls within the next 7 days?',
+      help: 'Select this only if an actual legal or filing deadline is approaching.'
+    },
+    {
+      key: 'hearing_within_7_days',
+      question: 'Has the court already scheduled a hearing within the next 7 days?',
+      help: 'Select this if you have been given a hearing date in the coming week.'
+    },
+    {
+      key: 'imminent_irreversible_harm',
+      question: 'Could waiting for the normal court process cause serious harm that may be difficult or impossible to undo?',
+      help: 'For example, losing access to essential property or another time-sensitive right.'
+    }
+  ];
+
   return (
     <>
       <style>{`
@@ -1733,6 +1656,101 @@ try {
           resize: vertical;
         }
 
+        .urgency-section {
+          padding: 1.2rem;
+          border: 1px solid #D7E8F2;
+          border-radius: 14px;
+          background: #F8FCFF;
+        }
+
+        .urgency-heading-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 1rem;
+        }
+
+        .urgency-heading-row label {
+          font-size: 1.05rem;
+        }
+
+        .urgency-count {
+          flex-shrink: 0;
+          padding: .25rem .65rem;
+          border-radius: 20px;
+          background: #E3F2FD;
+          color: #075985;
+          font-size: .8rem;
+          font-weight: 700;
+        }
+
+        .urgency-intro {
+          margin: .25rem 0 .5rem;
+          color: #5B6470;
+          font-size: .9rem;
+          line-height: 1.5;
+        }
+
+        .urgency-list {
+          display: flex;
+          flex-direction: column;
+          gap: .65rem;
+        }
+
+        .urgency-option {
+          display: flex;
+          align-items: flex-start;
+          gap: .7rem;
+          margin: 0;
+          padding: .8rem;
+          border: 1px solid #E1EAF0;
+          border-radius: 10px;
+          background: #FFFFFF;
+          cursor: pointer;
+          font-weight: normal;
+          line-height: 1.45;
+        }
+
+        .urgency-option:has(input:checked) {
+          border-color: #0288D1;
+          background: #F0F9FF;
+        }
+
+        .urgency-option input {
+          width: auto;
+          flex: 0 0 auto;
+          margin: .2rem 0 0;
+          accent-color: #0288D1;
+        }
+
+        .urgency-option-content {
+          display: flex;
+          flex-direction: column;
+          gap: .2rem;
+        }
+
+        .urgency-question {
+          color: #1F2937;
+          font-weight: 600;
+        }
+
+        .urgency-number {
+          color: #0288D1;
+        }
+
+        .urgency-help {
+          color: #64748B;
+          font-size: .84rem;
+          font-weight: 400;
+        }
+
+        @media (max-width: 600px) {
+          .urgency-section { padding: .9rem; }
+          .urgency-option { padding: .7rem; }
+          .urgency-heading-row { align-items: flex-start; }
+        }
+        .probability-list { margin: .4rem 0 0; padding-left: 1.3rem; }
+        .model-disclaimer { margin-top: .8rem; font-size: .88rem; color: #555; }
         .clerk-info {
           padding: 1rem;
 
@@ -2117,6 +2135,22 @@ try {
                     {predictedPriority ||
                       'Unknown'}
 
+                    {priorityProbabilities && (
+                      <>
+                        <br />
+                        <strong>Priority probabilities:</strong>
+                        <ul className="probability-list">
+                          {['HIGH', 'MEDIUM', 'LOW'].map((label) => (
+                            <li key={label}>
+                              {label}: {Number(
+                                priorityProbabilities[label] ?? 0
+                              ).toFixed(2)}%
+                            </li>
+                          ))}
+                        </ul>
+                      </>
+                    )}
+
                     <br />
                     <br />
 
@@ -2132,6 +2166,10 @@ try {
                         ).toFixed(2)} days`
                       : 'Not available'
                     }
+
+                    {priorityDisclaimer && (
+                      <p className="model-disclaimer">{priorityDisclaimer}</p>
+                    )}
 
                   </div>
 
@@ -2286,6 +2324,43 @@ try {
                     />
 
                   </div>
+
+                  {/* Seven short, clearly explained urgency questions for the AI priority model. */}
+                  <section className="form-group urgency-section" aria-labelledby="urgency-heading">
+                    <div className="urgency-heading-row">
+                      <label id="urgency-heading">Urgent Situation (Optional)</label>
+                      <span className="urgency-count">
+                        {Object.values(priorityFactors).filter(Boolean).length} selected
+                      </span>
+                    </div>
+                    <p className="urgency-intro">
+                      Tick only the statements that are true for your case. If none apply, leave all boxes unchecked.
+                      These answers help the AI estimate case urgency; they do not guarantee a priority decision.
+                    </p>
+
+                    <div className="urgency-list">
+                      {urgencyQuestions.map(({ key, question, help }, index) => (
+                        <label className="urgency-option" key={key}>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(priorityFactors[key])}
+                            onChange={(e) =>
+                              setPriorityFactors((previous) => ({
+                                ...previous,
+                                [key]: e.target.checked
+                              }))
+                            }
+                          />
+                          <span className="urgency-option-content">
+                            <span className="urgency-question">
+                              <span className="urgency-number">{index + 1}.</span> {question}
+                            </span>
+                            <span className="urgency-help">{help}</span>
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  </section>
 
                   {/* CLERK INFO */}
 
