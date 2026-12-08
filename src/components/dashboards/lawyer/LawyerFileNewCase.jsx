@@ -20,6 +20,7 @@ import {
   ref,
   push,
   set,
+  update,
   serverTimestamp,
   onValue
 } from 'firebase/database';
@@ -36,6 +37,84 @@ const LawyerFileNewCase = () => {
 
   const user = auth.currentUser;
 
+  // Use the same backend host as the running frontend. For LAN/mobile
+  // access, set VITE_API_BASE_URL in the frontend .env file.
+  const API_BASE_URL =
+    import.meta.env.VITE_API_BASE_URL ||
+    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
+      ? 'http://127.0.0.1:8000'
+      : `${window.location.protocol}//${window.location.hostname}:8000`);
+
+  const generateDocumentHash = async (description, files) => {
+    if (!window.crypto?.subtle) {
+      throw new Error('SHA-256 hashing requires localhost or HTTPS.');
+    }
+
+    const fileData = [];
+    for (const file of files) {
+      const buffer = await file.arrayBuffer();
+      fileData.push({
+        name: file.name,
+        type: file.type,
+        size: file.size,
+        content: Array.from(new Uint8Array(buffer))
+      });
+    }
+
+    const payload = new TextEncoder().encode(JSON.stringify({
+      description,
+      documents: fileData
+    }));
+    const digest = await window.crypto.subtle.digest('SHA-256', payload);
+    return Array.from(new Uint8Array(digest))
+      .map((byte) => byte.toString(16).padStart(2, '0'))
+      .join('');
+  };
+
+  const uploadDocuments = async (caseId, files) => {
+    if (!files.length) return [];
+
+    const form = new FormData();
+    form.append('caseId', caseId);
+    files.forEach((file) => form.append('files', file));
+
+    const response = await fetch(`${API_BASE_URL}/upload-case-documents`, {
+      method: 'POST',
+      body: form
+    });
+    const result = await response.json().catch(() => ({}));
+
+    if (!response.ok || result.success !== true) {
+      throw new Error(result.detail || result.error || 'Document upload failed.');
+    }
+
+    return (result.documents || []).map((document) => ({
+      ...document,
+      url: document.url?.startsWith('http')
+        ? document.url
+        : `${API_BASE_URL}${document.url || ''}`
+    }));
+  };
+
+  const callBlockchain = async (path, payload) => {
+    const response = await fetch(`${API_BASE_URL}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const responseText = await response.text();
+    let result = {};
+    try {
+      result = responseText ? JSON.parse(responseText) : {};
+    } catch {
+      result = { detail: responseText };
+    }
+    if (!response.ok) {
+      throw new Error(result.detail || result.message || `Blockchain request failed (${response.status})`);
+    }
+    return result;
+  };
+
   // ============================================================
   // FORM DATA
   // ============================================================
@@ -46,7 +125,6 @@ const LawyerFileNewCase = () => {
     clientPhone: '',
     clientAddress: '',
 
-    caseType: '',
     defendantName: '',
     description: '',
 
@@ -87,6 +165,20 @@ const LawyerFileNewCase = () => {
 
   const [predictedDuration, setPredictedDuration] =
     useState(null);
+
+  const [priorityFactors, setPriorityFactors] = useState({
+    custody_or_detention: false,
+    imminent_harm: false,
+    vulnerable_person_immediate_risk: false,
+    urgent_interim_relief: false,
+    deadline_within_7_days: false,
+    hearing_within_7_days: false,
+    imminent_irreversible_harm: false
+  });
+
+  const [priorityProbabilities, setPriorityProbabilities] = useState(null);
+  const [priorityDisclaimer, setPriorityDisclaimer] = useState('');
+  const [blockchainRegistered, setBlockchainRegistered] = useState(false);
 
   // ============================================================
   // ERROR
@@ -210,21 +302,6 @@ const LawyerFileNewCase = () => {
   }, [user]);
 
   // ============================================================
-  // CASE TYPES
-  // ============================================================
-
-  const caseTypes = [
-    'Civil Dispute',
-    'Family Matter',
-    'Property Dispute',
-    'Criminal Case',
-    'Corporate Dispute',
-    'Consumer Complaint',
-    'Employment Dispute',
-    'Other'
-  ];
-
-  // ============================================================
   // INPUT CHANGE
   // ============================================================
 
@@ -313,6 +390,7 @@ const LawyerFileNewCase = () => {
 
     setError('');
     setLoading(true);
+    setBlockchainRegistered(false);
 
     // ==========================================================
     // VALIDATION
@@ -322,7 +400,6 @@ const LawyerFileNewCase = () => {
       !formData.clientName.trim() ||
       !formData.clientEmail.trim() ||
       !formData.clientPhone.trim() ||
-      !formData.caseType ||
       !formData.defendantName.trim() ||
       !formData.description.trim()
     ) {
@@ -379,6 +456,43 @@ const LawyerFileNewCase = () => {
         );
 
       // ========================================================
+      // EXTRACT UPLOADED DOCUMENT TEXT FOR AI CLASSIFICATION AND DURATION MODEL
+      // ========================================================
+
+      let extractedDocumentText = '';
+      let extractedPageCount = 0;
+      let extractedWordCount = 0;
+      let extractedCharacterCount = 0;
+      let extractedSentenceCount = 0;
+
+      if (formData.documents.length > 0) {
+        try {
+          const extractionForm = new FormData();
+          formData.documents.forEach((file) => extractionForm.append('files', file));
+          const extractionResponse = await fetch(`${API_BASE_URL}/extract-case-documents`, {
+            method: 'POST',
+            body: extractionForm
+          });
+
+          if (extractionResponse.ok) {
+            const extractionResult = await extractionResponse.json();
+            if (extractionResult.success) {
+              const extracted = extractionResult.documents || [];
+              extractedDocumentText = extracted.map((doc) => doc.text || '').filter(Boolean).join('\n\n');
+              extractedPageCount = extracted.reduce((sum, doc) => sum + Number(doc.page_count || 0), 0);
+              extractedWordCount = extracted.reduce((sum, doc) => sum + Number(doc.word_count || 0), 0);
+              extractedCharacterCount = extracted.reduce((sum, doc) => sum + Number(doc.character_count || 0), 0);
+              extractedSentenceCount = extracted.reduce((sum, doc) => sum + Number(doc.sentence_count || 0), 0);
+            }
+          }
+        } catch (extractionError) {
+          // Filing can continue using the typed case description if extraction fails.
+          console.warn('Document text extraction failed; using case description only.', extractionError);
+        }
+      }
+
+
+      // ========================================================
       // AI CASE CLASSIFICATION
       // ========================================================
 
@@ -389,24 +503,21 @@ const LawyerFileNewCase = () => {
         page_count: 1,
 
         word_count:
-          words.length,
+          words.length + extractedWordCount,
 
         character_count:
-          description.length,
+          description.length + extractedCharacterCount,
 
         sentence_count:
-          sentences.length,
+          sentences.length + extractedSentenceCount,
 
         paragraph_count:
           paragraphs.length,
 
         avg_word_per_page:
-          words.length,
+          (words.length + extractedWordCount) / (extractedPageCount || 1),
 
-        case_subtype:
-          String(
-            formData.caseType
-          ),
+        case_subtype: 'unknown',
 
         classification_confidence: 0,
 
@@ -416,10 +527,7 @@ const LawyerFileNewCase = () => {
 
         case_age: 0,
 
-        charges:
-          String(
-            formData.caseType
-          ),
+        charges: '',
 
         number_of_parties: 2,
 
@@ -504,12 +612,13 @@ const LawyerFileNewCase = () => {
         assignment_priority:
           'medium',
 
-        description
+        description:
+          `${description}\n\n${extractedDocumentText}`
       };
 
       const classificationResponse =
         await fetch(
-          'http://192.168.43.223:8000/predict-case-classification',
+          `${API_BASE_URL}/predict-case-classification`,
           {
             method: 'POST',
 
@@ -552,156 +661,6 @@ const LawyerFileNewCase = () => {
       );
 
       // ========================================================
-      // AI PRIORITY
-      // ========================================================
-
-      const priorityPayload = {
-        complexity_score: 0.5,
-
-        case_age: 0,
-
-        estimated_duration_days: 0,
-
-        hearing_count: 0,
-
-        adjournment_count: 0,
-
-        pending_references: 0,
-
-        judgment_complexity: 0.5,
-
-        workload_score: 0,
-
-        total_citations: 0,
-
-        cases_cited_count: 0,
-
-        statutes_cited_count: 0,
-
-        foreign_citations: 0,
-
-        number_of_parties: 2,
-
-        page_count: 1,
-
-        word_count:
-          words.length,
-
-        sentence_count:
-          sentences.length,
-
-        is_appeal: 0,
-
-        case_type_civil:
-          String(aiCaseType)
-            .toLowerCase()
-            .includes('civil')
-            ? 1
-            : 0,
-
-        case_type_constitutional: 0,
-
-        case_type_corporate:
-          String(aiCaseType)
-            .toLowerCase()
-            .includes('corporate')
-            ? 1
-            : 0,
-
-        case_type_criminal:
-          String(aiCaseType)
-            .toLowerCase()
-            .includes('criminal')
-            ? 1
-            : 0,
-
-        case_type_election: 0,
-
-        case_type_family:
-          String(aiCaseType)
-            .toLowerCase()
-            .includes('family')
-            ? 1
-            : 0,
-
-        case_type_service: 0,
-
-        case_type_tax: 0,
-
-        case_type_uncategorized:
-          String(aiCaseType)
-            .toLowerCase()
-            .includes('unknown')
-            ? 1
-            : 0
-      };
-
-      const priorityResponse =
-        await fetch(
-          'http://192.168.43.223:8000/predict-priority',
-          {
-            method: 'POST',
-
-            headers: {
-              'Content-Type':
-                'application/json',
-
-              Accept:
-                'application/json'
-            },
-
-            body:
-              JSON.stringify(
-                priorityPayload
-              )
-          }
-        );
-
-      if (!priorityResponse.ok) {
-        const errorText =
-          await priorityResponse.text();
-
-        throw new Error(
-          `Priority prediction failed: ${errorText}`
-        );
-      }
-
-      const priorityResult =
-        await priorityResponse.json();
-
-      const aiPriority =
-        priorityResult
-          ?.predicted_priority ??
-        null;
-
-      let priorityLabel =
-        'Unknown';
-
-      if (
-        String(aiPriority) === '1'
-      ) {
-        priorityLabel = 'High';
-      } else if (
-        String(aiPriority) === '2'
-      ) {
-        priorityLabel = 'Medium';
-      } else if (
-        String(aiPriority) === '3'
-      ) {
-        priorityLabel = 'Low';
-      } else if (
-        aiPriority !== null &&
-        aiPriority !== undefined
-      ) {
-        priorityLabel =
-          String(aiPriority);
-      }
-
-      setPredictedPriority(
-        priorityLabel
-      );
-
-      // ========================================================
       // AI DURATION
       // ========================================================
 
@@ -709,19 +668,16 @@ const LawyerFileNewCase = () => {
         year:
           new Date().getFullYear(),
 
-        page_count: 1,
+        page_count: extractedPageCount || 1,
 
-        word_count:
-          words.length,
+        word_count: words.length + extractedWordCount,
 
-        character_count:
-          description.length,
+        character_count: description.length + extractedCharacterCount,
 
-        sentence_count:
-          sentences.length,
+        sentence_count: sentences.length + extractedSentenceCount,
 
         avg_word_per_page:
-          words.length,
+          (words.length + extractedWordCount) / (extractedPageCount || 1),
 
         case_number: '',
 
@@ -734,7 +690,7 @@ const LawyerFileNewCase = () => {
         bench: '',
 
         headnotes:
-          description,
+          `${description}\n\n${extractedDocumentText}`,
 
         acts_referred: '',
 
@@ -747,10 +703,7 @@ const LawyerFileNewCase = () => {
         case_type:
           String(aiCaseType),
 
-        case_subtype:
-          String(
-            formData.caseType
-          ),
+        case_subtype: 'unknown',
 
         classification_confidence:
           0.5,
@@ -760,10 +713,7 @@ const LawyerFileNewCase = () => {
 
         case_age: 0,
 
-        charges:
-          String(
-            formData.caseType
-          ),
+        charges: '',
 
         sections_applied: '',
 
@@ -801,7 +751,7 @@ const LawyerFileNewCase = () => {
 
       const durationResponse =
         await fetch(
-          'http://192.168.43.223:8000/predict-case-duration',
+          `${API_BASE_URL}/predict-case-duration`,
           {
             method: 'POST',
 
@@ -837,9 +787,43 @@ const LawyerFileNewCase = () => {
           ?.predicted_duration_days ??
         null;
 
-      setPredictedDuration(
-        durationDays
-      );
+      setPredictedDuration(durationDays);
+
+      // ========================================================
+      // STRUCTURED PRIORITY MODEL (current project model)
+      // ========================================================
+
+      const normalizedCaseType = String(aiCaseType)
+        .trim()
+        .toLowerCase()
+        .replace(/[\s-]+/g, '_');
+
+      const priorityPayload = {
+        case_type: normalizedCaseType,
+        case_subtype: normalizedCaseType,
+        ...priorityFactors,
+        complexity_score: 0.5,
+        estimated_duration_days:
+          durationDays !== null && Number.isFinite(Number(durationDays))
+            ? Number(durationDays)
+            : 180,
+        pending_references_at_filing: 0
+      };
+
+      const priorityResponse = await fetch(`${API_BASE_URL}/predict-priority-structured`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(priorityPayload)
+      });
+      const priorityResult = await priorityResponse.json().catch(() => ({}));
+      if (!priorityResponse.ok || priorityResult.success !== true) {
+        throw new Error(priorityResult.detail || priorityResult.error || 'Structured priority prediction failed.');
+      }
+
+      const priorityLabel = String(priorityResult.predicted_priority || 'Unknown').toUpperCase();
+      setPredictedPriority(priorityLabel);
+      setPriorityProbabilities(priorityResult.probabilities || null);
+      setPriorityDisclaimer(priorityResult.disclaimer || '');
 
       // ========================================================
       // CREATE CASE
@@ -852,10 +836,12 @@ const LawyerFileNewCase = () => {
         push(casesRef).key;
 
       if (!newCaseKey) {
-        throw new Error(
-          'Could not generate case ID.'
-        );
+        throw new Error('Could not generate case ID.');
       }
+
+      // Upload actual files to FastAPI and calculate the case hash.
+      const documentHash = await generateDocumentHash(description, formData.documents);
+      const uploadedDocuments = await uploadDocuments(newCaseKey, formData.documents);
 
       // ========================================================
       // LAWYER INFORMATION
@@ -925,7 +911,7 @@ const LawyerFileNewCase = () => {
         // ======================================================
 
         caseType:
-          formData.caseType,
+          String(aiCaseType),
 
         predictedCaseType:
           String(aiCaseType),
@@ -943,10 +929,20 @@ const LawyerFileNewCase = () => {
 
         description,
 
-        documentNames:
-          formData.documents.map(
-            (file) => file.name
-          ),
+        documents: uploadedDocuments,
+
+        documentNames: uploadedDocuments.map((document) => document.name || document.fileName),
+
+        documentHash,
+        updatedDocumentHash: documentHash,
+        blockchainStatus: 'PENDING',
+        blockchainRegisteredAt: null,
+        blockchainMessage: 'Waiting for Hyperledger Fabric registration',
+
+        priorityModel: 'Structured XGBoost Priority Model',
+        priorityProbabilities,
+        priorityFeaturesUsed: priorityPayload,
+        priorityDisclaimer,
 
         // ======================================================
         // CLERK WORKFLOW
@@ -1004,7 +1000,7 @@ const LawyerFileNewCase = () => {
           true,
 
         aiModel:
-          'Case Classification + Priority + Duration Models',
+          'Case Classification + Structured XGBoost Priority + Duration Models',
 
         aiProcessedAt:
           new Date().toISOString(),
@@ -1022,12 +1018,47 @@ const LawyerFileNewCase = () => {
       // ========================================================
 
       await set(
-        ref(
-          db,
-          `cases/${newCaseKey}`
-        ),
+        ref(db, `cases/${newCaseKey}`),
         caseData
       );
+
+      // ========================================================
+      // REGISTER CASE AND EACH DOCUMENT ON HYPERLEDGER FABRIC
+      // ========================================================
+
+      const blockchainResult = await callBlockchain('/blockchain/register-case', {
+        caseId: newCaseKey,
+        caseType: String(aiCaseType),
+        documentHash,
+        registeredBy: user.uid
+      });
+
+      if (
+        blockchainResult.success === false ||
+        (blockchainResult.status && blockchainResult.status !== 'success')
+      ) {
+        throw new Error(blockchainResult.message || blockchainResult.detail || 'Blockchain case registration failed.');
+      }
+
+      for (const document of uploadedDocuments) {
+        const documentBlockchainResult = await callBlockchain('/blockchain/register-document', {
+          caseId: newCaseKey,
+          documentHash: document.documentHash,
+          fileName: document.fileName || document.name,
+          uploadedBy: user.uid
+        });
+
+        if (documentBlockchainResult.success === false) {
+          throw new Error(documentBlockchainResult.message || 'Document blockchain registration failed.');
+        }
+      }
+
+      await update(ref(db, `cases/${newCaseKey}`), {
+        blockchainStatus: 'REGISTERED',
+        blockchainRegisteredAt: new Date().toISOString(),
+        blockchainMessage: 'Case and uploaded documents registered on Hyperledger Fabric'
+      });
+      setBlockchainRegistered(true);
 
       // ========================================================
       // SEND CASE REQUEST TO ALL CLERKS
@@ -1119,14 +1150,10 @@ const LawyerFileNewCase = () => {
       }, 5000);
 
     } catch (err) {
-      console.error(
-        'LAWYER CASE SUBMISSION ERROR:',
-        err
-      );
+      console.error('LAWYER CASE SUBMISSION ERROR:', err);
 
       setError(
-        err.message ||
-        'Failed to submit case. Please try again.'
+        err.message || 'Failed to submit case. Please try again.'
       );
     } finally {
       setLoading(false);
@@ -1456,6 +1483,29 @@ const LawyerFileNewCase = () => {
           padding: 5px;
         }
 
+        .priority-factor-grid {
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          gap: .75rem;
+        }
+
+        .priority-factor {
+          display: flex;
+          align-items: flex-start;
+          gap: .6rem;
+          padding: .75rem;
+          border: 1px solid #D1E8F5;
+          border-radius: 10px;
+          color: #334155;
+          font-size: .88rem;
+          cursor: pointer;
+        }
+
+        .priority-factor input {
+          margin-top: 3px;
+          accent-color: #0288D1;
+        }
+
         .clerk-info {
           padding: 1rem;
 
@@ -1638,7 +1688,8 @@ const LawyerFileNewCase = () => {
             padding: 1.3rem;
           }
 
-          .form-grid {
+          .form-grid,
+          .priority-factor-grid {
             grid-template-columns: 1fr;
           }
 
@@ -1750,9 +1801,7 @@ const LawyerFileNewCase = () => {
                   </h2>
 
                   <p>
-                    The case has been filed on
-                    behalf of your client and
-                    sent to the clerk for approval.
+                    The case has been analyzed by AI, registered on Hyperledger Fabric, and sent to the clerk for approval.
                   </p>
 
                   <div className="ai-result">
@@ -1801,6 +1850,14 @@ const LawyerFileNewCase = () => {
                     }
 
                   </div>
+
+                  {priorityDisclaimer && (
+                    <p className="workflow-note">{priorityDisclaimer}</p>
+                  )}
+
+                  <p>
+                    Blockchain: <strong>{blockchainRegistered ? 'Registered' : 'Registration pending'}</strong>
+                  </p>
 
                   <p className="case-id-text">
 
@@ -2027,47 +2084,21 @@ const LawyerFileNewCase = () => {
 
                   <div className="form-grid">
 
-                    {/* CASE TYPE */}
+                    {/* AI CASE TYPE - PREDICTED FROM DESCRIPTION */}
 
                     <div className="form-group">
 
                       <label>
-                        Case Type
-                        <span className="required">
-                          {' '}*
-                        </span>
+                        Case Type (AI Prediction)
                       </label>
 
-                      <select
-                        name="caseType"
+                      <div className="form-control" style={{ padding: '12px', minHeight: '44px', background: '#f8fafc' }}>
+                        {predictedCaseType || 'AI will predict the case type after you submit the case description.'}
+                      </div>
 
-                        value={
-                          formData.caseType
-                        }
-
-                        onChange={
-                          handleChange
-                        }
-
-                        required
-                      >
-
-                        <option value="">
-                          Select Case Type
-                        </option>
-
-                        {caseTypes.map(
-                          (type) => (
-                            <option
-                              key={type}
-                              value={type}
-                            >
-                              {type}
-                            </option>
-                          )
-                        )}
-
-                      </select>
+                      <small>
+                        Do not select a case type manually. AI analyzes the case description and predicts it automatically.
+                      </small>
 
                     </div>
 
@@ -2134,6 +2165,43 @@ const LawyerFileNewCase = () => {
                   </div>
 
                   {/* ==================================================
+                     AI PRIORITY FACTORS
+                  ================================================== */}
+
+                  <div className="section-title">
+                    <FaRobot />
+                    AI Priority Assessment
+                  </div>
+
+                  <div className="workflow-note">
+                    Select any urgent circumstances that apply. These answers are sent to the structured AI priority model.
+                  </div>
+
+                  <div className="priority-factor-grid">
+                    {[
+                      ['custody_or_detention', 'Client is in custody or detention'],
+                      ['imminent_harm', 'There is an imminent risk of harm'],
+                      ['vulnerable_person_immediate_risk', 'A vulnerable person faces immediate risk'],
+                      ['urgent_interim_relief', 'Urgent interim relief is required'],
+                      ['deadline_within_7_days', 'A legal deadline is within 7 days'],
+                      ['hearing_within_7_days', 'A hearing is within 7 days'],
+                      ['imminent_irreversible_harm', 'There is a risk of irreversible harm']
+                    ].map(([key, label]) => (
+                      <label key={key} className="priority-factor">
+                        <input
+                          type="checkbox"
+                          checked={priorityFactors[key]}
+                          onChange={(event) => setPriorityFactors((previous) => ({
+                            ...previous,
+                            [key]: event.target.checked
+                          }))}
+                        />
+                        <span>{label}</span>
+                      </label>
+                    ))}
+                  </div>
+
+                  {/* ==================================================
                      CLERK WORKFLOW
                   ================================================== */}
 
@@ -2180,6 +2248,8 @@ const LawyerFileNewCase = () => {
                         id="lawyerFileUpload"
 
                         multiple
+
+                        accept=".pdf,.doc,.docx,.jpg,.jpeg,.png"
 
                         onChange={
                           handleFileUpload

@@ -47,7 +47,9 @@ const ClerkDashboard = () => {
   const [recentCases, setRecentCases] = useState([]);
   const [pendingCases, setPendingCases] = useState([]);
   const [allCases, setAllCases] = useState([]);
+  const [myRegisteredCases, setMyRegisteredCases] = useState([]);
   const [selectedStat, setSelectedStat] = useState(null);
+  const [viewingCase, setViewingCase] = useState(null);
   const [notifications, setNotifications] = useState([]);
 
   const [loading, setLoading] = useState(true);
@@ -140,10 +142,15 @@ const ClerkDashboard = () => {
       return false;
     }
 
+    // VERY IMPORTANT:
+    // Once clerk has approved, NEVER show the case
+    // in pending clerk approval list.
     if (isClerkApproved(caseItem)) {
       return false;
     }
 
+    // Once clerk has rejected, NEVER show it
+    // in pending approval list.
     if (isClerkRejected(caseItem)) {
       return false;
     }
@@ -201,6 +208,7 @@ const ClerkDashboard = () => {
           setRecentCases([]);
           setPendingCases([]);
           setAllCases([]);
+          setMyRegisteredCases([]);
           setLoading(false);
           return;
         }
@@ -243,8 +251,36 @@ const ClerkDashboard = () => {
             getTime(a.createdAt)
         );
 
-        // Keep all Firebase cases available for clickable stat cards.
+        // Keep the complete Firebase case list for clickable statistics.
         setAllCases(casesArray);
+
+        // Only show cases registered by the currently logged-in Clerk.
+        const ownClerkCases = casesArray.filter((caseItem) => {
+          const registeredRole = String(
+            caseItem.registeredByRole ||
+            caseItem.filedByRole ||
+            caseItem.userRole ||
+            ''
+          ).toLowerCase();
+
+          const registeredByCurrentClerk =
+            caseItem.registeredBy === user.uid ||
+            caseItem.registeredById === user.uid ||
+            caseItem.clerkId === user.uid ||
+            caseItem.createdBy === user.uid ||
+            (caseItem.userId === user.uid && registeredRole === 'clerk');
+
+          const registeredAsClerk =
+            registeredRole === 'clerk' ||
+            caseItem.filedByClerk === true ||
+            caseItem.registeredBy === user.uid ||
+            caseItem.registeredById === user.uid ||
+            caseItem.clerkId === user.uid;
+
+          return registeredByCurrentClerk && registeredAsClerk;
+        });
+
+        setMyRegisteredCases(ownClerkCases);
 
         // ======================================================
         // REGISTERED
@@ -354,6 +390,7 @@ const ClerkDashboard = () => {
       setRecentCases([]);
       setPendingCases([]);
       setAllCases([]);
+      setMyRegisteredCases([]);
       setLoading(false);
     };
 
@@ -503,7 +540,6 @@ const ClerkDashboard = () => {
       }
     );
   };
-
   // ============================================================
   // BLOCKCHAIN API HELPER
   // ============================================================
@@ -555,6 +591,7 @@ const ClerkDashboard = () => {
       return;
     }
 
+    // Prevent double approval
     if (isClerkApproved(caseItem)) {
       alert(
         'This case has already been approved by the clerk.'
@@ -587,7 +624,7 @@ const ClerkDashboard = () => {
       const approvalTime =
         new Date().toISOString();
 
-      // ========================================================
+              // ========================================================
       // VERIFY CASE ON HYPERLEDGER FABRIC FIRST
       // ========================================================
 
@@ -612,8 +649,10 @@ const ClerkDashboard = () => {
       // ========================================================
 
       const caseUpdate = {
+        // MAIN STATUS
         status: 'Clerk Approved',
 
+        // CLERK APPROVAL
         clerkApprovalStatus: 'Approved',
         clerkApproved: true,
 
@@ -628,9 +667,11 @@ const ClerkDashboard = () => {
         clerkApprovedAt:
           approvalTime,
 
+        // LAWYER FLOW
         lawyerSelectionAllowed: true,
         lawyerRequestAllowed: true,
 
+        // RESET ANY OLD LAWYER REQUEST FLAGS
         lawyerRequestStatus: 'Not Requested',
 
         lawyerRequestSent: false,
@@ -641,6 +682,7 @@ const ClerkDashboard = () => {
         lawyerAssignedName: '',
         lawyerAssignedEmail: '',
 
+        // KEEP TIMESTAMPS
         updatedAt: approvalTime
       };
 
@@ -658,34 +700,35 @@ const ClerkDashboard = () => {
         caseUpdate
       );
 
-      // ========================================================
-      // RECORD CLERK APPROVAL ON BLOCKCHAIN
-      // ========================================================
-
-      try {
-        await callBlockchain(
-          '/blockchain/record-case-event',
-          {
-            caseId: caseItem.id,
-            eventType: 'CASE_APPROVED_BY_CLERK',
-            details: 'Case successfully approved by Clerk.',
-            actorId: user.uid
-          }
-        );
-
-        console.log(
-          'Clerk approval event recorded on blockchain.'
-        );
-
-      } catch (historyError) {
-        console.error(
-          'Blockchain approval history error:',
-          historyError
-        );
-      }
 
       // ========================================================
-      // REMOVE CASE FROM LOCAL PENDING LIST
+// RECORD CLERK APPROVAL ON BLOCKCHAIN
+// ========================================================
+
+try {
+  await callBlockchain(
+    '/blockchain/record-case-event',
+    {
+      caseId: caseItem.id,
+      eventType: 'CASE_APPROVED_BY_CLERK',
+      details: 'Case successfully approved by Clerk.',
+      actorId: user.uid
+    }
+  );
+
+  console.log(
+    'Clerk approval event recorded on blockchain.'
+  );
+
+} catch (historyError) {
+  console.error(
+    'Blockchain approval history error:',
+    historyError
+  );
+}
+      // ========================================================
+      // IMPORTANT:
+      // REMOVE CASE FROM LOCAL PENDING LIST IMMEDIATELY
       // ========================================================
 
       setPendingCases((previousCases) =>
@@ -767,7 +810,6 @@ const ClerkDashboard = () => {
       alert(
         'Case approved successfully.\n\nThe case is no longer pending.\n\nThe citizen can now select a lawyer and send a lawyer request.'
       );
-
     } catch (err) {
       console.error(
         'APPROVE CASE ERROR:',
@@ -783,7 +825,6 @@ const ClerkDashboard = () => {
         err.message ||
           'Failed to approve case.'
       );
-
     } finally {
       setProcessingCase(null);
     }
@@ -845,8 +886,7 @@ const ClerkDashboard = () => {
 
       const rejectionTime =
         new Date().toISOString();
-
-      // ========================================================
+              // ========================================================
       // RECORD REJECTION EVENT ON BLOCKCHAIN FIRST
       // ========================================================
 
@@ -860,7 +900,7 @@ const ClerkDashboard = () => {
         {
           caseId: selectedCase.id,
           eventType: 'CASE_REJECTED_BY_CLERK',
-          details: `Case rejected by Clerk. Reason: ${reason}`,
+         details: `Case rejected by Clerk. Reason: ${reason}`,
           actorId: user.uid
         }
       );
@@ -870,9 +910,11 @@ const ClerkDashboard = () => {
       );
 
       const caseUpdate = {
+        // MAIN STATUS
         status:
           'Rejected by Clerk',
 
+        // CLERK APPROVAL
         clerkApprovalStatus:
           'Rejected',
 
@@ -896,6 +938,7 @@ const ClerkDashboard = () => {
         clerkRejectedAt:
           rejectionTime,
 
+        // LAWYER FLOW DISABLED
         lawyerSelectionAllowed:
           false,
 
@@ -1014,7 +1057,6 @@ const ClerkDashboard = () => {
       alert(
         'Case rejected successfully.\n\nCitizen has been notified about the missing information.'
       );
-
     } catch (err) {
       console.error(
         'REJECT CASE ERROR:',
@@ -1030,11 +1072,56 @@ const ClerkDashboard = () => {
         err.message ||
           'Failed to reject case.'
       );
-
     } finally {
       setProcessingCase(null);
     }
   };
+
+  // Separate pending cases by the role that filed them.
+  const isLawyerFiledCase = (caseItem) =>
+    String(caseItem.filedByRole || caseItem.userRole || '').toLowerCase() === 'lawyer' ||
+    caseItem.filedByLawyer === true ||
+    caseItem.filedOnBehalfOfClient === true;
+
+  const lawyerPendingCases = pendingCases.filter(isLawyerFiledCase);
+  const citizenPendingCases = pendingCases.filter((caseItem) => !isLawyerFiledCase(caseItem));
+
+  // ============================================================
+  // STAT CARDS
+  // ============================================================
+
+  const statCards = [
+    {
+      icon: <FaFileAlt />,
+      label: 'Registered Cases',
+      value: stats.registered,
+      color: '#4A6CF7'
+    },
+    {
+      icon: <FaClock />,
+      label: 'Pending Review',
+      value: stats.pending,
+      color: '#FF9A56'
+    },
+    {
+      icon: <FaUsers />,
+      label: 'Assigned to Judges',
+      value: stats.assigned,
+      color: '#00E676'
+    },
+    {
+      icon: <FaCheckCircle />,
+      label: 'Verified Documents',
+      value: stats.verified,
+      color: '#7C4DFF'
+    },
+    {
+      icon: <FaDatabase />,
+      label: 'My Registered Cases',
+      value: myRegisteredCases.length,
+      color: '#0EA5A4'
+    }
+  ];
 
   // ============================================================
   // CASES SHOWN WHEN A STAT CARD IS CLICKED
@@ -1074,39 +1161,12 @@ const ClerkDashboard = () => {
       ));
     }
 
+    if (selectedStat === 'My Registered Cases') {
+      return myRegisteredCases;
+    }
+
     return [];
   };
-
-  // ============================================================
-  // STAT CARDS
-  // ============================================================
-
-  const statCards = [
-    {
-      icon: <FaFileAlt />,
-      label: 'Registered Cases',
-      value: stats.registered,
-      color: '#4A6CF7'
-    },
-    {
-      icon: <FaClock />,
-      label: 'Pending Review',
-      value: stats.pending,
-      color: '#FF9A56'
-    },
-    {
-      icon: <FaUsers />,
-      label: 'Assigned to Judges',
-      value: stats.assigned,
-      color: '#00E676'
-    },
-    {
-      icon: <FaCheckCircle />,
-      label: 'Verified Documents',
-      value: stats.verified,
-      color: '#7C4DFF'
-    }
-  ];
 
   // ============================================================
   // STATUS STYLE
@@ -1336,6 +1396,18 @@ const ClerkDashboard = () => {
         .stat-label {
           font-size: 0.85rem;
           color: #6B7280;
+        }
+
+        .pending-cases-grid {
+          display: grid;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 1.25rem;
+          align-items: start;
+        }
+
+        .pending-cases-grid .section-card {
+          min-width: 0;
+          margin-bottom: 1.5rem;
         }
 
         .section-card {
@@ -1629,16 +1701,6 @@ const ClerkDashboard = () => {
           z-index: 9999;
         }
 
-        .reject-modal {
-          width: 100%;
-          max-width: 520px;
-          background: white;
-          border-radius: 18px;
-          padding: 1.5rem;
-          box-shadow:
-            0 20px 60px rgba(0,0,0,0.25);
-        }
-
         .stat-details-modal {
           width: 100%;
           max-width: 850px;
@@ -1650,48 +1712,63 @@ const ClerkDashboard = () => {
           box-shadow: 0 20px 60px rgba(0,0,0,0.25);
         }
 
-        .stat-details-modal .modal-header h3 {
-          color: #1A1A1A;
+        .stat-details-list {
+          display: flex;
+          flex-direction: column;
+          gap: 0.75rem;
         }
 
-        .stat-case-row {
-          display: grid;
-          grid-template-columns: 1.3fr 1fr 1fr auto;
-          gap: 0.8rem;
+        .stat-detail-item {
+          display: flex;
+          justify-content: space-between;
           align-items: center;
-          padding: 0.9rem;
-          margin-bottom: 0.65rem;
-          border: 1px solid #E5E7EB;
+          gap: 1rem;
+          padding: 1rem;
+          border: 1px solid #DDEAF3;
           border-radius: 10px;
           background: #F9FCFF;
         }
 
-        .stat-case-id {
-          color: #0288D1;
-          font-weight: 700;
-          font-size: 0.82rem;
-          word-break: break-all;
+        .stat-detail-main {
+          min-width: 0;
+          display: flex;
+          flex-direction: column;
+          gap: 0.25rem;
         }
 
-        .stat-case-field {
-          color: #374151;
-          font-size: 0.85rem;
+        .stat-detail-id {
+          color: #0288D1;
+          font-size: 0.8rem;
+          font-weight: 800;
           overflow-wrap: anywhere;
         }
 
-        .stat-case-status {
-          display: inline-block;
-          padding: 0.3rem 0.55rem;
-          border-radius: 20px;
-          font-size: 0.72rem;
+        .stat-detail-name {
+          color: #1A1A1A;
+          font-weight: 700;
+        }
+
+        .stat-detail-type {
+          color: #6B7280;
+          font-size: 0.85rem;
+        }
+
+        .stat-detail-status {
+          padding: 0.35rem 0.7rem;
+          border-radius: 50px;
+          font-size: 0.75rem;
           font-weight: 700;
           white-space: nowrap;
         }
 
-        @media (max-width: 650px) {
-          .stat-case-row {
-            grid-template-columns: 1fr;
-          }
+        .reject-modal {
+          width: 100%;
+          max-width: 520px;
+          background: white;
+          border-radius: 18px;
+          padding: 1.5rem;
+          box-shadow:
+            0 20px 60px rgba(0,0,0,0.25);
         }
 
         .modal-header {
@@ -1775,6 +1852,10 @@ const ClerkDashboard = () => {
             grid-template-columns: 1fr;
           }
 
+          .pending-cases-grid {
+            grid-template-columns: 1fr;
+          }
+
           .case-meta {
             grid-template-columns:
               repeat(2, 1fr);
@@ -1791,6 +1872,11 @@ const ClerkDashboard = () => {
           }
 
           .pending-case-top {
+            flex-direction: column;
+          }
+
+          .stat-detail-item {
+            align-items: flex-start;
             flex-direction: column;
           }
 
@@ -1906,16 +1992,6 @@ const ClerkDashboard = () => {
             (stat, index) => (
               <motion.div
                 key={index}
-                role="button"
-                tabIndex={0}
-                onClick={() => setSelectedStat(stat.label)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter' || event.key === ' ') {
-                    event.preventDefault();
-                    setSelectedStat(stat.label);
-                  }
-                }}
-                style={{ cursor: 'pointer' }}
                 initial={{
                   opacity: 0,
                   y: 20
@@ -1928,6 +2004,17 @@ const ClerkDashboard = () => {
                   delay:
                     index * 0.1
                 }}
+                role="button"
+                tabIndex={0}
+                aria-label={`View ${stat.label}`}
+                onClick={() => setSelectedStat(stat.label)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setSelectedStat(stat.label);
+                  }
+                }}
+                style={{ cursor: 'pointer' }}
               >
 
                 <GlassCard
@@ -1972,6 +2059,8 @@ const ClerkDashboard = () => {
             PENDING CASES
         ====================================================== */}
 
+        <div className="pending-cases-grid">
+
         <GlassCard className="section-card">
 
           <div className="section-header">
@@ -1994,7 +2083,7 @@ const ClerkDashboard = () => {
 
             <span className="pending-badge">
 
-              {pendingCases.length}
+              {citizenPendingCases.length}
               {' '}
               Pending
 
@@ -2002,7 +2091,7 @@ const ClerkDashboard = () => {
 
           </div>
 
-          {pendingCases.length === 0 ? (
+          {citizenPendingCases.length === 0 ? (
 
             <div
               style={{
@@ -2032,7 +2121,7 @@ const ClerkDashboard = () => {
 
             <div className="pending-case-list">
 
-              {pendingCases.map(
+              {citizenPendingCases.map(
                 (caseItem) => {
 
                   const caseId =
@@ -2260,41 +2349,7 @@ const ClerkDashboard = () => {
                         <button
                           type="button"
                           className="view-btn"
-                          onClick={() => {
-
-                            alert(
-                              `Case ID: ${caseId}
-
-Citizen: ${
-                                caseItem.userDisplayName ||
-                                caseItem.citizenName ||
-                                'Citizen'
-                              }
-
-Email: ${
-                                caseItem.userEmail ||
-                                caseItem.citizenEmail ||
-                                'N/A'
-                              }
-
-Defendant: ${
-                                caseItem.defendantName ||
-                                'N/A'
-                              }
-
-Case Type: ${
-                                caseItem.caseType ||
-                                'N/A'
-                              }
-
-Description:
-${
-                                caseItem.description ||
-                                'N/A'
-                              }`
-                            );
-
-                          }}
+                          onClick={() => setViewingCase(caseItem)}
                           disabled={
                             processingCase ===
                             caseItem.id
@@ -2357,6 +2412,360 @@ ${
           )}
 
         </GlassCard>
+
+
+        <GlassCard className="section-card">
+
+          <div className="section-header">
+
+            <h3>
+
+              <FaClock
+                style={{
+                  marginRight:
+                    '0.5rem',
+                  color:
+                    '#FF9A56'
+                }}
+              />
+
+              Lawyer Cases
+              Pending Approval
+
+            </h3>
+
+            <span className="pending-badge">
+
+              {lawyerPendingCases.length}
+              {' '}
+              Pending
+
+            </span>
+
+          </div>
+
+          {lawyerPendingCases.length === 0 ? (
+
+            <div
+              style={{
+                textAlign: 'center',
+                padding: '2rem',
+                color: '#6B7280'
+              }}
+            >
+
+              <FaCheckCircle
+                style={{
+                  fontSize: '2.5rem',
+                  color: '#16A34A',
+                  marginBottom: '0.7rem'
+                }}
+              />
+
+              <p>
+                No lawyer cases
+                are waiting for
+                approval.
+              </p>
+
+            </div>
+
+          ) : (
+
+            <div className="pending-case-list">
+
+              {lawyerPendingCases.map(
+                (caseItem) => {
+
+                  const caseId =
+                    caseItem.caseNumber ||
+                    caseItem.caseId ||
+                    caseItem.id;
+
+                  const status =
+                    caseItem.status ||
+                    'Pending Clerk Approval';
+
+                  return (
+
+                    <motion.div
+                      key={
+                        caseItem.id
+                      }
+                      className="pending-case"
+                      initial={{
+                        opacity: 0,
+                        y: 10
+                      }}
+                      animate={{
+                        opacity: 1,
+                        y: 0
+                      }}
+                    >
+
+                      {/* HEADER */}
+
+                      <div className="pending-case-top">
+
+                        <div className="case-main-info">
+
+                          <div className="case-id">
+                            Case ID:
+                            {' '}
+                            {caseId}
+                          </div>
+
+                          <div className="case-citizen">
+                            Client:
+                            {' '}
+                            {caseItem.clientName || 'Not provided'}
+                          </div>
+                          <div className="case-citizen">
+                            Lawyer:
+                            {' '}
+                            {caseItem.selectedLawyerName || caseItem.assignedLawyerName || caseItem.userDisplayName || 'Not available'}
+                          </div>
+
+                          <div className="case-type">
+                            {caseItem.caseType ||
+                              caseItem.predictedCaseType ||
+                              'Case Type Not Provided'}
+                          </div>
+
+                        </div>
+
+                        <span
+                          className="case-status"
+                          style={
+                            getStatusStyle(
+                              status
+                            )
+                          }
+                        >
+                          {status}
+                        </span>
+
+                      </div>
+
+                      {/* DESCRIPTION */}
+
+                      <div className="case-description">
+
+                        <strong>
+                          Defendant:
+                        </strong>
+
+                        {' '}
+
+                        {caseItem.defendantName ||
+                          'Not provided'}
+
+                        <br />
+
+                        <strong>
+                          Description:
+                        </strong>
+
+                        <br />
+
+                        {caseItem.description ||
+                          'No description provided.'}
+
+                      </div>
+
+                      {/* AI */}
+
+                      <div
+                        style={{
+                          marginBottom:
+                            '0.8rem'
+                        }}
+                      >
+
+                        <span className="ai-badge">
+
+                          <FaRobot />
+
+                          AI Processed
+
+                        </span>
+
+                      </div>
+
+                      {/* META */}
+
+                      <div className="case-meta">
+
+                        <div className="meta-box">
+
+                          <span className="meta-label">
+                            AI Case Type
+                          </span>
+
+                          <span className="meta-value">
+                            {caseItem.predictedCaseType ||
+                              'N/A'}
+                          </span>
+
+                        </div>
+
+                        <div className="meta-box">
+
+                          <span className="meta-label">
+                            AI Priority
+                          </span>
+
+                          <span className="meta-value">
+                            {caseItem.predictedPriority ||
+                              'N/A'}
+                          </span>
+
+                        </div>
+
+                        <div className="meta-box">
+
+                          <span className="meta-label">
+                            AI Duration
+                          </span>
+
+                          <span className="meta-value">
+
+                            {caseItem.predictedDurationDays !==
+                              undefined &&
+                            caseItem.predictedDurationDays !==
+                              null
+                              ? `${Number(
+                                  caseItem.predictedDurationDays
+                                ).toFixed(
+                                  2
+                                )} days`
+                              : 'N/A'}
+
+                          </span>
+
+                        </div>
+
+                        <div className="meta-box">
+
+                          <span className="meta-label">
+                            Documents
+                          </span>
+
+                          <span className="meta-value">
+
+                            {Array.isArray(
+                              caseItem.documentNames
+                            )
+                              ? caseItem.documentNames.length
+                              : Array.isArray(
+                                  caseItem.documents
+                                )
+                              ? caseItem.documents.length
+                              : 0}
+
+                          </span>
+
+                        </div>
+
+                      </div>
+
+                      {/* CITIZEN */}
+
+                      <div
+                        style={{
+                          background:
+                            '#F8FAFC',
+                          borderRadius:
+                            '8px',
+                          padding:
+                            '0.7rem',
+                          marginBottom:
+                            '1rem',
+                          fontSize:
+                            '0.85rem'
+                        }}
+                      >
+
+                        <strong>Client Email:</strong>{' '}
+                        {caseItem.clientEmail || 'Not available'}
+                        <br />
+                        <strong>Lawyer Email:</strong>{' '}
+                        {caseItem.userEmail || 'Not available'}
+
+                      </div>
+
+                      {/* ACTIONS */}
+
+                      <div className="case-actions">
+
+                        <button
+                          type="button"
+                          className="view-btn"
+                          onClick={() => setViewingCase(caseItem)}
+                          disabled={
+                            processingCase ===
+                            caseItem.id
+                          }
+                        >
+                          <FaEye />
+                          View
+                        </button>
+
+                        <button
+                          type="button"
+                          className="reject-btn"
+                          onClick={() =>
+                            openRejectModal(
+                              caseItem
+                            )
+                          }
+                          disabled={
+                            processingCase ===
+                            caseItem.id
+                          }
+                        >
+                          <FaTimes />
+                          Reject
+                        </button>
+
+                        <button
+                          type="button"
+                          className="approve-btn"
+                          onClick={() =>
+                            handleApproveCase(
+                              caseItem
+                            )
+                          }
+                          disabled={
+                            processingCase ===
+                            caseItem.id
+                          }
+                        >
+
+                          <FaCheck />
+
+                          {processingCase ===
+                          caseItem.id
+                            ? 'Processing...'
+                            : 'Approve'}
+
+                        </button>
+
+                      </div>
+
+                    </motion.div>
+
+                  );
+                }
+              )}
+
+            </div>
+
+          )}
+
+        </GlassCard>
+
+        </div>
 
         {/* ======================================================
             RECENT CASES + QUICK ACTIONS
@@ -2457,6 +2866,8 @@ ${
                 Verify Documents
               </Link>
 
+              
+
             </div>
 
           </GlassCard>
@@ -2534,6 +2945,7 @@ ${
                     </div>
 
                   </div>
+
                 )
               )
 
@@ -2552,22 +2964,23 @@ ${
       </div>
 
       {/* ========================================================
-          STAT DETAILS MODAL
+          CLICKABLE STAT DETAILS MODAL
       ======================================================== */}
 
       {selectedStat && (
         <div
           className="modal-overlay"
-          onClick={(event) => {
-            if (event.target === event.currentTarget) {
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
               setSelectedStat(null);
             }
           }}
         >
           <div className="stat-details-modal">
-
             <div className="modal-header">
-              <h3>{selectedStat}</h3>
+              <h3 style={{ color: '#1A1A1A' }}>
+                {selectedStat} ({getSelectedStatCases().length})
+              </h3>
 
               <button
                 type="button"
@@ -2579,85 +2992,119 @@ ${
               </button>
             </div>
 
-            <p style={{ color: '#6B7280', marginTop: 0 }}>
-              Total Cases: <strong>{getSelectedStatCases().length}</strong>
-            </p>
-
-            {getSelectedStatCases().length === 0 ? (
-
-              <p style={{
-                textAlign: 'center',
-                padding: '2rem',
-                color: '#6B7280'
-              }}>
-                No cases found in this category.
-              </p>
-
-            ) : (
-
-              <>
-                <div
-                  className="stat-case-row"
-                  style={{
-                    background: '#EAF4FB',
-                    fontWeight: 800
-                  }}
-                >
-                  <span>Case ID</span>
-                  <span>Citizen Name</span>
-                  <span>Case Type</span>
-                  <span>Status</span>
-                </div>
-
+            {getSelectedStatCases().length > 0 ? (
+              <div className="stat-details-list">
                 {getSelectedStatCases().map((caseItem) => {
-                  const caseId =
-                    caseItem.caseNumber ||
-                    caseItem.caseId ||
-                    caseItem.id;
-
-                  const citizenName =
-                    caseItem.userDisplayName ||
-                    caseItem.citizenName ||
-                    'Citizen';
-
-                  const caseType =
-                    caseItem.caseType ||
-                    caseItem.predictedCaseType ||
-                    'N/A';
-
-                  const caseStatus =
-                    caseItem.status ||
-                    'N/A';
+                  const caseStatus = caseItem.status || 'Status not provided';
 
                   return (
-                    <div
-                      className="stat-case-row"
-                      key={caseItem.id}
-                    >
-                      <span className="stat-case-id">
-                        {caseId}
-                      </span>
+                    <div className="stat-detail-item" key={caseItem.id}>
+                      <div className="stat-detail-main">
+                        <span className="stat-detail-id">
+                          Case ID: {caseItem.caseNumber || caseItem.caseId || caseItem.id}
+                        </span>
 
-                      <span className="stat-case-field">
-                        {citizenName}
-                      </span>
+                        <span className="stat-detail-name">
+                          Citizen: {caseItem.userDisplayName || caseItem.citizenName || 'Citizen'}
+                        </span>
 
-                      <span className="stat-case-field">
-                        {caseType}
-                      </span>
+                        <span className="stat-detail-type">
+                          Case Type: {caseItem.caseType || caseItem.predictedCaseType || 'Not provided'}
+                        </span>
+                      </div>
 
-                      <span
-                        className="stat-case-status"
-                        style={getStatusStyle(caseStatus)}
-                      >
-                        {caseStatus}
-                      </span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+                        <span
+                          className="stat-detail-status"
+                          style={getStatusStyle(caseStatus)}
+                        >
+                          {caseStatus}
+                        </span>
+                        <button
+                          type="button"
+                          className="modal-cancel"
+                          onClick={() => setViewingCase(caseItem)}
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}
+                        >
+                          <FaEye /> View
+                        </button>
+                      </div>
                     </div>
                   );
                 })}
-              </>
+              </div>
+            ) : (
+              <p style={{ textAlign: 'center', color: '#6B7280', padding: '2rem 0' }}>
+                No cases found in this category.
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================
+          FULL CASE DETAILS VIEW MODAL
+      ======================================================== */}
+      {viewingCase && (
+        <div
+          className="modal-overlay"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setViewingCase(null);
+          }}
+        >
+          <div className="stat-details-modal" style={{ maxWidth: '760px', maxHeight: '85vh', overflowY: 'auto' }}>
+            <div className="modal-header">
+              <h3 style={{ color: '#1A1A1A' }}>Case Details</h3>
+              <button type="button" className="close-modal" onClick={() => setViewingCase(null)} aria-label="Close case details">
+                <FaTimes />
+              </button>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '1rem', padding: '1rem 0' }}>
+              {[
+                ['Case ID', viewingCase.caseNumber || viewingCase.caseId || viewingCase.id],
+                ['Case Title', viewingCase.caseTitle || viewingCase.title || viewingCase.subject || 'Not provided'],
+                ['Case Type', viewingCase.caseType || viewingCase.predictedCaseType || 'Not provided'],
+                ['Priority', viewingCase.priority || viewingCase.predictedPriority || 'Not provided'],
+                ['Estimated Duration', viewingCase.estimatedDurationDays || viewingCase.predictedDurationDays || viewingCase.estimatedDuration || 'Not provided'],
+                ['Status', viewingCase.status || 'Not provided'],
+                ['Applicant / Citizen', viewingCase.userDisplayName || viewingCase.citizenName || viewingCase.applicantName || 'Not provided'],
+                ['Defendant', viewingCase.defendantName || viewingCase.defendant || 'Not provided'],
+                ['Filed By', viewingCase.filedByRole || viewingCase.userRole || viewingCase.registeredByRole || 'Not provided'],
+                ['Filing Date', viewingCase.createdAt ? (typeof viewingCase.createdAt === 'number' ? new Date(viewingCase.createdAt).toLocaleString() : String(viewingCase.createdAt)) : viewingCase.submittedAt || 'Not provided']
+              ].map(([label, value]) => (
+                <div key={label} style={{ padding: '0.85rem', borderRadius: '10px', background: '#F8FAFC' }}>
+                  <div style={{ fontSize: '0.78rem', color: '#64748B', marginBottom: '0.35rem' }}>{label}</div>
+                  <div style={{ color: '#1E293B', fontWeight: 600, overflowWrap: 'anywhere' }}>{String(value)}</div>
+                </div>
+              ))}
+            </div>
+
+            <div style={{ padding: '0.9rem', borderRadius: '10px', background: '#F8FAFC', marginBottom: '1rem' }}>
+              <div style={{ fontSize: '0.82rem', color: '#64748B', marginBottom: '0.4rem', fontWeight: 600 }}>Case Description</div>
+              <div style={{ color: '#1E293B', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                {viewingCase.caseDescription || viewingCase.description || viewingCase.details || 'No description provided.'}
+              </div>
+            </div>
+
+            {(viewingCase.documents || viewingCase.caseDocuments) && (
+              <div style={{ padding: '0.9rem', borderRadius: '10px', background: '#F8FAFC', marginBottom: '1rem' }}>
+                <div style={{ fontSize: '0.82rem', color: '#64748B', marginBottom: '0.4rem', fontWeight: 600 }}>Documents</div>
+                {Array.isArray(viewingCase.documents || viewingCase.caseDocuments) ? (
+                  (viewingCase.documents || viewingCase.caseDocuments).map((doc, index) => (
+                    <div key={doc?.id || doc?.name || index} style={{ padding: '0.3rem 0', color: '#1E293B' }}>
+                      {typeof doc === 'string' ? doc : (doc?.name || doc?.fileName || doc?.documentName || `Document ${index + 1}`)}
+                    </div>
+                  ))
+                ) : (
+                  <div style={{ color: '#1E293B' }}>Documents attached</div>
+                )}
+              </div>
             )}
 
+            <div className="modal-actions">
+              <button type="button" className="modal-cancel" onClick={() => setViewingCase(null)}>Close</button>
+            </div>
           </div>
         </div>
       )}
